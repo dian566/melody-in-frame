@@ -180,6 +180,50 @@ const SCALE = [
 const SEED_ADDRESS = "0xa03569533117ad33f67c7a5e4e509e39bac72e9d";
 const MELODY_NO = "001";
 
+// The melody SYMPHONY's recipe must produce for the seed address above.
+// Kept as a guard: if the derivation ever drifts (a typo in the scale,
+// a wrong hash), the program fails loudly instead of rendering a wrong
+// card. The self-check runs before any pixel is drawn.
+const EXPECTED_MELODY: Array<{ name: string; beats: number }> = [
+  { name: "A4", beats: 1 },
+  { name: "E5", beats: 1 },
+  { name: "A5", beats: 0.5 },
+  { name: "C5", beats: 1 },
+  { name: "A5", beats: 0.5 },
+  { name: "E5", beats: 1 },
+  { name: "C4", beats: 0.5 },
+  { name: "D4", beats: 0.5 },
+];
+
+function assertSeedAddress(addressHex: string): void {
+  const clean = addressHex.replace(/^0x/, "");
+  if (clean.length !== 40 || !/^[0-9a-fA-F]{40}$/.test(clean)) {
+    throw new Error(
+      `seed address must be 20 hex bytes (40 hex chars), got: ${addressHex}`,
+    );
+  }
+}
+
+function verifyMelody(notes: MelodyNote[]): void {
+  if (notes.length !== EXPECTED_MELODY.length) {
+    throw new Error(
+      `expected ${EXPECTED_MELODY.length} notes, derived ${notes.length}`,
+    );
+  }
+  for (let i = 0; i < notes.length; i++) {
+    if (
+      notes[i].name !== EXPECTED_MELODY[i].name ||
+      notes[i].beats !== EXPECTED_MELODY[i].beats
+    ) {
+      throw new Error(
+        `melody drift at note ${i + 1}: expected ` +
+          `${EXPECTED_MELODY[i].name} (${EXPECTED_MELODY[i].beats}), got ` +
+          `${notes[i].name} (${notes[i].beats})`,
+      );
+    }
+  }
+}
+
 interface MelodyNote {
   name: string;
   midi: number;
@@ -187,6 +231,7 @@ interface MelodyNote {
 }
 
 function deriveMelody(addressHex: string): MelodyNote[] {
+  assertSeedAddress(addressHex);
   const clean = addressHex.replace(/^0x/, "");
   const addrBytes: number[] = [];
   for (let i = 0; i < clean.length; i += 2) {
@@ -520,11 +565,13 @@ function render(notes: MelodyNote[]): Buffer {
   cv.fillRect(staffX1 - 8, staffTop, 3, staffBottom - staffTop, INK);
   cv.fillRect(staffX1 - 2, staffTop, 2, staffBottom - staffTop, INK);
 
-  // The eight notes.
-  const noteXs: number[] = [];
-  for (let i = 0; i < 8; i++) noteXs.push(170 + i * 97.5);
+  // The eight notes, evenly spaced across the staff: first note centre
+  // at x = 170, then one step of 97.5 px per note.
+  const STAFF_NOTE_X0 = 170;
+  const NOTE_SPACING = 97.5;
+  const noteX = (i: number): number => STAFF_NOTE_X0 + i * NOTE_SPACING;
   notes.forEach((note, i) => {
-    const x = noteXs[i];
+    const x = noteX(i);
     const step = noteStep(note.name);
     const y = staffBottom - stepPx * step;
     // Ledger lines for line-positions outside the staff.
@@ -612,6 +659,8 @@ function render(notes: MelodyNote[]): Buffer {
 
 function main(): void {
   const notes = deriveMelody(SEED_ADDRESS);
+  verifyMelody(notes);
+  console.log("self-check: derived melody matches the documented values");
   const outDir = process.env.OUTPUT_DIR ?? "/output";
   const outPath = `${outDir}/entry.png`;
   fs.mkdirSync(outDir, { recursive: true });

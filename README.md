@@ -5,21 +5,23 @@
 [![reward](https://make.fun/badge/u-akun-cuan-melody-in-frame-show-your-symphony-de85daa2/dian566/melody-in-frame/reward.svg)](https://make.fun/bounty/u-akun-cuan-melody-in-frame-show-your-symphony-de85daa2?utm_source=github&utm_medium=readme&utm_campaign=u-akun-cuan-melody-in-frame-show-your-symphony-de85daa2)
 
 An entry for the [Melody in Frame](https://make.fun/bounty/u-akun-cuan-melody-in-frame-show-your-symphony-de85daa2)
-bounty on make.fun — one framed image of the entrant's SYMPHONY Prelude
-"Your Melody": eight notes on a staff, each named, with the Melody No.
-large and unmissable.
+bounty on make.fun. The program renders one framed image of the entrant's
+SYMPHONY Prelude "Your Melody": the eight notes on a staff, each note
+named with its length, and the Melody No. large and unmissable — built
+to be legible at a glance, which is what the pairwise judge scores.
 
 ## The melody
 
 **Melody No. 001** — A4 (1 beat) · E5 (1) · A5 (1/2) · C5 (1) · A5 (1/2) ·
 E5 (1) · C4 (1/2) · D4 (1/2). C-major pentatonic, 1 beat = 0.45 s.
+Total length: 6.5 beats, about 2.9 seconds at the canonical tempo.
 
 ## How it works
 
-Run `node main.ts` and the program derives the melody and renders the
-framed card to `/output/entry.png` (1024×1024 PNG, ~13 KB, inside the
-gate). Pure TypeScript, Node built-ins only — no network, no dependencies,
-no fonts on disk. The PNG is encoded by hand, the text is drawn with a
+Run `node main.ts` and the program derives the melody, checks it, and
+renders the framed card to `/output/entry.png` (1024×1024 PNG, ~13 KB).
+Pure TypeScript, Node built-ins only — no network, no dependencies, no
+fonts on disk. The PNG is encoded by hand, the text is drawn with a
 built-in 5×7 bitmap font, and the notation is drawn as vector shapes.
 
 The melody is derived with SYMPHONY's own public recipe
@@ -35,6 +37,14 @@ number of the first Prelude Pass: SYMPHONY issues Pass tokenIds in
 registration order starting at 1, and no Pass had been registered yet
 when this entry was built (the site's public `score-data.json` was
 empty).
+
+## Verification
+
+Before rendering, the program validates the seed address (20 hex bytes)
+and self-checks the derived melody against the documented notes above
+(`verifyMelody` in `main.ts`). If the derivation ever drifts, it fails
+loudly instead of drawing a wrong card. Re-running the program
+reproduces the exact same PNG bytes — the output is fully deterministic.
 
 Note: the on-chain Prelude registration itself — a wallet transaction
 that needs the entrant's own Binance Agent ID — is not part of this
