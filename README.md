@@ -14,7 +14,7 @@ to be legible at a glance, which is what the pairwise judge scores.
 
 **Melody No. 001** — A4 (1 beat) · E5 (1) · A5 (1/2) · C5 (1) · A5 (1/2) ·
 E5 (1) · C4 (1/2) · D4 (1/2). C-major pentatonic, 1 beat = 0.45 s.
-Total length: 6.5 beats, about 2.9 seconds at the canonical tempo.
+Total length: 6 beats, about 2.70 seconds at the canonical tempo.
 
 ## How it works
 

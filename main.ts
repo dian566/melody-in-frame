@@ -34,6 +34,10 @@
 // the entrant's own Binance Agent ID) is not part of this program: the
 // program renders the melody image, which is what the bounty judges.
 //
+// Options: set MELODY_SEED to another 20-byte hex address to render that
+// address's melody instead (the self-check below only runs for the
+// default seed). Set OUTPUT_DIR to change where entry.png is written.
+//
 // Pure TypeScript, Node built-ins only (fs, zlib). No network, no
 // dependencies, no fonts on disk: text is drawn with a small built-in
 // 5x7 bitmap font, notation with vector shapes, and the PNG is encoded
@@ -177,13 +181,17 @@ const SCALE = [
   { name: "G5", midi: 79 }, { name: "A5", midi: 81 },
 ];
 
-const SEED_ADDRESS = "0xa03569533117ad33f67c7a5e4e509e39bac72e9d";
+const DEFAULT_SEED = "0xa03569533117ad33f67c7a5e4e509e39bac72e9d";
+// MELODY_SEED lets anyone render another address's melody with the same
+// public recipe; the entry itself always uses the documented default.
+const SEED_ADDRESS = process.env.MELODY_SEED ?? DEFAULT_SEED;
 const MELODY_NO = "001";
 
-// The melody SYMPHONY's recipe must produce for the seed address above.
+// The melody SYMPHONY's recipe must produce for the default seed address.
 // Kept as a guard: if the derivation ever drifts (a typo in the scale,
 // a wrong hash), the program fails loudly instead of rendering a wrong
-// card. The self-check runs before any pixel is drawn.
+// card. The self-check runs before any pixel is drawn, and only for the
+// default seed (another address has its own, different melody).
 const EXPECTED_MELODY: Array<{ name: string; beats: number }> = [
   { name: "A4", beats: 1 },
   { name: "E5", beats: 1 },
@@ -248,6 +256,18 @@ function deriveMelody(addressHex: string): MelodyNote[] {
     });
   }
   return notes;
+}
+
+// Total length of a melody in beats (0.45 s per beat at canonical tempo).
+function totalBeats(notes: MelodyNote[]): number {
+  return notes.reduce((sum, n) => sum + n.beats, 0);
+}
+
+// One-line human summary, e.g. "A4 (1) - E5 (1) - A5 (1/2) - ...".
+function describeMelody(notes: MelodyNote[]): string {
+  return notes
+    .map((n) => `${n.name} (${n.beats === 0.5 ? "1/2" : "1"})`)
+    .join(" - ");
 }
 
 // ---------------------------------------------------------------------------
@@ -659,15 +679,20 @@ function render(notes: MelodyNote[]): Buffer {
 
 function main(): void {
   const notes = deriveMelody(SEED_ADDRESS);
-  verifyMelody(notes);
-  console.log("self-check: derived melody matches the documented values");
+  if (SEED_ADDRESS.toLowerCase() === DEFAULT_SEED.toLowerCase()) {
+    verifyMelody(notes);
+    console.log("self-check: derived melody matches the documented values");
+  }
   const outDir = process.env.OUTPUT_DIR ?? "/output";
   const outPath = `${outDir}/entry.png`;
   fs.mkdirSync(outDir, { recursive: true });
   const png = render(notes);
   fs.writeFileSync(outPath, png);
-  const summary = notes.map((n) => `${n.name} (${n.beats})`).join(" - ");
+  const summary = describeMelody(notes);
   console.log(`melody: ${summary}`);
+  console.log(
+    `length: ${totalBeats(notes)} beats (~${(totalBeats(notes) * 0.45).toFixed(2)} s)`,
+  );
   console.log(`wrote ${outPath} (${png.length} bytes, 1024x1024)`);
 }
 
