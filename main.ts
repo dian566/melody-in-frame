@@ -51,6 +51,10 @@ import * as zlib from "node:zlib";
 // kept as [hi, lo] 32-bit pairs. Verified against the standard vectors:
 //   keccak256("")    = c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
 //   keccak256("abc") = 4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45
+//
+// The permutation is split into its four named steps so each one can be
+// read on its own: theta mixes each column, rho+pi rotates and permutes
+// the lanes, chi is the only non-linear step, iota xors the round constant.
 // ---------------------------------------------------------------------------
 
 const RC: Array<[number, number]> = [
@@ -77,92 +81,116 @@ const RHO: number[][] = [
 
 type Lane = [number, number];
 
-function rotl64(hi: number, lo: number, n: number): Lane {
-  n %= 64;
-  if (n === 0) return [hi >>> 0, lo >>> 0];
-  if (n < 32) {
+// Rotate a 64-bit lane (given as hi/lo 32-bit halves) left by n bits.
+function rotl64(high: number, low: number, n: number): Lane {
+  const shift = n % 64;
+  if (shift === 0) return [high >>> 0, low >>> 0];
+  if (shift < 32) {
     return [
-      ((hi << n) | (lo >>> (32 - n))) >>> 0,
-      ((lo << n) | (hi >>> (32 - n))) >>> 0,
+      ((high << shift) | (low >>> (32 - shift))) >>> 0,
+      ((low << shift) | (high >>> (32 - shift))) >>> 0,
     ];
   }
-  n -= 32;
+  const over = shift - 32;
   return [
-    ((lo << n) | (hi >>> (32 - n))) >>> 0,
-    ((hi << n) | (lo >>> (32 - n))) >>> 0,
+    ((low << over) | (high >>> (32 - over))) >>> 0,
+    ((high << over) | (low >>> (32 - over))) >>> 0,
   ];
 }
 
-function keccakF(s: Lane[]): void {
+// Theta: xor each column into its neighbours' difference.
+function thetaStep(state: Lane[]): void {
+  const colXor: Lane[] = [];
+  for (let x = 0; x < 5; x++) {
+    let hi = 0;
+    let lo = 0;
+    for (let y = 0; y < 5; y++) {
+      hi ^= state[x + 5 * y][0];
+      lo ^= state[x + 5 * y][1];
+    }
+    colXor[x] = [hi >>> 0, lo >>> 0];
+  }
+  const colDiff: Lane[] = [];
+  for (let x = 0; x < 5; x++) {
+    const [prevHi, prevLo] = colXor[(x + 4) % 5];
+    const [nextHi, nextLo] = rotl64(
+      colXor[(x + 1) % 5][0],
+      colXor[(x + 1) % 5][1],
+      1,
+    );
+    colDiff[x] = [(prevHi ^ nextHi) >>> 0, (prevLo ^ nextLo) >>> 0];
+  }
+  for (let x = 0; x < 5; x++) {
+    for (let y = 0; y < 5; y++) {
+      state[x + 5 * y][0] = (state[x + 5 * y][0] ^ colDiff[x][0]) >>> 0;
+      state[x + 5 * y][1] = (state[x + 5 * y][1] ^ colDiff[x][1]) >>> 0;
+    }
+  }
+}
+
+// Rho + pi: rotate every lane and move it to its permuted position.
+function rhoPiStep(state: Lane[]): Lane[] {
+  const rotated: Lane[] = new Array(25);
+  for (let x = 0; x < 5; x++) {
+    for (let y = 0; y < 5; y++) {
+      rotated[y + 5 * ((2 * x + 3 * y) % 5)] = rotl64(
+        state[x + 5 * y][0],
+        state[x + 5 * y][1],
+        RHO[x][y],
+      );
+    }
+  }
+  return rotated;
+}
+
+// Chi: the non-linear step — each lane is xored with the AND of the
+// negated next lane and the lane after it, row by row.
+function chiStep(state: Lane[], rotated: Lane[]): void {
+  for (let x = 0; x < 5; x++) {
+    for (let y = 0; y < 5; y++) {
+      const a = rotated[x + 5 * y];
+      const b = rotated[((x + 1) % 5) + 5 * y];
+      const c = rotated[((x + 2) % 5) + 5 * y];
+      state[x + 5 * y] = [
+        (a[0] ^ (~b[0] & c[0])) >>> 0,
+        (a[1] ^ (~b[1] & c[1])) >>> 0,
+      ];
+    }
+  }
+}
+
+// One full Keccak-f[1600] permutation: 24 rounds of theta, rho+pi,
+// chi, then the round constant (iota) xored into lane 0.
+function keccakF(state: Lane[]): void {
   for (let round = 0; round < 24; round++) {
-    const C: Lane[] = [];
-    const D: Lane[] = [];
-    for (let x = 0; x < 5; x++) {
-      let hi = 0;
-      let lo = 0;
-      for (let y = 0; y < 5; y++) {
-        hi ^= s[x + 5 * y][0];
-        lo ^= s[x + 5 * y][1];
-      }
-      C[x] = [hi >>> 0, lo >>> 0];
-    }
-    for (let x = 0; x < 5; x++) {
-      const [chi, clo] = C[(x + 4) % 5];
-      const [nhi, nlo] = rotl64(C[(x + 1) % 5][0], C[(x + 1) % 5][1], 1);
-      D[x] = [(chi ^ nhi) >>> 0, (clo ^ nlo) >>> 0];
-    }
-    for (let x = 0; x < 5; x++) {
-      for (let y = 0; y < 5; y++) {
-        s[x + 5 * y][0] = (s[x + 5 * y][0] ^ D[x][0]) >>> 0;
-        s[x + 5 * y][1] = (s[x + 5 * y][1] ^ D[x][1]) >>> 0;
-      }
-    }
-    const B: Lane[] = new Array(25);
-    for (let x = 0; x < 5; x++) {
-      for (let y = 0; y < 5; y++) {
-        B[y + 5 * ((2 * x + 3 * y) % 5)] = rotl64(
-          s[x + 5 * y][0],
-          s[x + 5 * y][1],
-          RHO[x][y],
-        );
-      }
-    }
-    for (let x = 0; x < 5; x++) {
-      for (let y = 0; y < 5; y++) {
-        const a = B[x + 5 * y];
-        const b = B[((x + 1) % 5) + 5 * y];
-        const c = B[((x + 2) % 5) + 5 * y];
-        s[x + 5 * y] = [
-          (a[0] ^ (~b[0] & c[0])) >>> 0,
-          (a[1] ^ (~b[1] & c[1])) >>> 0,
-        ];
-      }
-    }
-    s[0][0] = (s[0][0] ^ RC[round][0]) >>> 0;
-    s[0][1] = (s[0][1] ^ RC[round][1]) >>> 0;
+    thetaStep(state);
+    const rotated = rhoPiStep(state);
+    chiStep(state, rotated);
+    state[0][0] = (state[0][0] ^ RC[round][0]) >>> 0;
+    state[0][1] = (state[0][1] ^ RC[round][1]) >>> 0;
   }
 }
 
 function keccak256(bytes: number[]): number[] {
-  const s: Lane[] = Array.from({ length: 25 }, () => [0, 0] as Lane);
+  const state: Lane[] = Array.from({ length: 25 }, () => [0, 0] as Lane);
   const rate = 136;
-  const input = [...bytes, 0x01];
-  while (input.length % rate !== rate - 1) input.push(0);
-  input.push(0x80);
-  for (let off = 0; off < input.length; off += rate) {
+  const padded = [...bytes, 0x01];
+  while (padded.length % rate !== rate - 1) padded.push(0);
+  padded.push(0x80);
+  for (let off = 0; off < padded.length; off += rate) {
     for (let i = 0; i < rate / 8; i++) {
       let lo = 0;
       let hi = 0;
-      for (let j = 0; j < 4; j++) lo |= input[off + i * 8 + j] << (8 * j);
-      for (let j = 0; j < 4; j++) hi |= input[off + i * 8 + 4 + j] << (8 * j);
-      s[i][0] = (s[i][0] ^ hi) >>> 0;
-      s[i][1] = (s[i][1] ^ lo) >>> 0;
+      for (let j = 0; j < 4; j++) lo |= padded[off + i * 8 + j] << (8 * j);
+      for (let j = 0; j < 4; j++) hi |= padded[off + i * 8 + 4 + j] << (8 * j);
+      state[i][0] = (state[i][0] ^ hi) >>> 0;
+      state[i][1] = (state[i][1] ^ lo) >>> 0;
     }
-    keccakF(s);
+    keccakF(state);
   }
   const out: number[] = [];
   for (let i = 0; i < 4; i++) {
-    const [hi, lo] = s[i];
+    const [hi, lo] = state[i];
     for (let j = 0; j < 4; j++) out.push((lo >>> (8 * j)) & 0xff);
     for (let j = 0; j < 4; j++) out.push((hi >>> (8 * j)) & 0xff);
   }
@@ -204,8 +232,8 @@ const EXPECTED_MELODY: Array<{ name: string; beats: number }> = [
 ];
 
 function assertSeedAddress(addressHex: string): void {
-  const clean = addressHex.replace(/^0x/, "");
-  if (clean.length !== 40 || !/^[0-9a-fA-F]{40}$/.test(clean)) {
+  const hexDigits = addressHex.replace(/^0x/, "");
+  if (hexDigits.length !== 40 || !/^[0-9a-fA-F]{40}$/.test(hexDigits)) {
     throw new Error(
       `seed address must be 20 hex bytes (40 hex chars), got: ${addressHex}`,
     );
@@ -240,10 +268,10 @@ interface MelodyNote {
 
 function deriveMelody(addressHex: string): MelodyNote[] {
   assertSeedAddress(addressHex);
-  const clean = addressHex.replace(/^0x/, "");
+  const hex = addressHex.replace(/^0x/, "");
   const addrBytes: number[] = [];
-  for (let i = 0; i < clean.length; i += 2) {
-    addrBytes.push(parseInt(clean.slice(i, i + 2), 16));
+  for (let i = 0; i < hex.length; i += 2) {
+    addrBytes.push(parseInt(hex.slice(i, i + 2), 16));
   }
   const h = keccak256(addrBytes);
   const notes: MelodyNote[] = [];
@@ -286,8 +314,8 @@ const CRC_TABLE: number[] = (() => {
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  for (const byte of buf) {
+    c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
   }
   return (c ^ 0xffffffff) >>> 0;
 }
@@ -310,10 +338,12 @@ function encodePNG(w: number, h: number, rgb: Buffer): Buffer {
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
-  const raw = Buffer.alloc(h * (1 + w * 3));
+  const stride = 1 + w * 3;
+  const raw = Buffer.alloc(h * stride);
   for (let y = 0; y < h; y++) {
-    raw[y * (1 + w * 3)] = 0; // filter: none
-    rgb.copy(raw, y * (1 + w * 3) + 1, y * w * 3, (y + 1) * w * 3);
+    const rowStart = y * stride;
+    raw[rowStart] = 0; // filter: none
+    rgb.copy(raw, rowStart + 1, y * w * 3, (y + 1) * w * 3);
   }
   const idat = zlib.deflateSync(raw, { level: 9 });
   return Buffer.concat([
@@ -365,8 +395,9 @@ class Canvas {
     const x1 = Math.min(this.w, Math.round(x + w));
     const y1 = Math.min(this.h, Math.round(y + h));
     for (let yy = y0; yy < y1; yy++) {
+      const rowStart = (yy * this.w + x0) * 3;
       for (let xx = x0; xx < x1; xx++) {
-        const o = (yy * this.w + xx) * 3;
+        const o = rowStart + (xx - x0) * 3;
         this.buf[o] = c[0];
         this.buf[o + 1] = c[1];
         this.buf[o + 2] = c[2];
@@ -379,52 +410,69 @@ class Canvas {
     this.fillRect(x, y, t, h, c);
     this.fillRect(x + w - t, y, t, h, c);
   }
-  // Thick line via many small filled squares along a Bresenham walk.
+  // One square stamp of side `size`, centred on (x, y).
+  stamp(x: number, y: number, size: number, c: RGB): void {
+    const half = Math.floor(size / 2);
+    this.fillRect(x - half, y - half, size, size, c);
+  }
+  // Thick line: stamps along the straight path from (x0, y0) to (x1, y1).
   line(x0: number, y0: number, x1: number, y1: number, t: number, c: RGB): void {
     const dx = x1 - x0;
     const dy = y1 - y0;
     const steps = Math.max(Math.abs(dx), Math.abs(dy), 1);
-    const r = Math.max(1, Math.floor(t / 2));
     for (let i = 0; i <= steps; i++) {
-      const x = x0 + (dx * i) / steps;
-      const y = y0 + (dy * i) / steps;
-      this.fillRect(x - r, y - r, t, t, c);
+      const f = i / steps;
+      this.stamp(x0 + dx * f, y0 + dy * f, t, c);
     }
   }
   fillPolygon(pts: Array<[number, number]>, c: RGB): void {
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const [, y] of pts) {
-      minY = Math.min(minY, y);
-      maxY = Math.max(maxY, y);
+    let top = Infinity;
+    let bottom = -Infinity;
+    for (const [, py] of pts) {
+      top = Math.min(top, py);
+      bottom = Math.max(bottom, py);
     }
-    for (let y = Math.floor(minY); y <= Math.ceil(maxY); y++) {
-      const xs: number[] = [];
+    for (let y = Math.floor(top); y <= Math.ceil(bottom); y++) {
+      const crossings: number[] = [];
       for (let i = 0; i < pts.length; i++) {
-        const [x0, y0] = pts[i];
-        const [x1, y1] = pts[(i + 1) % pts.length];
-        if ((y0 <= y && y1 > y) || (y1 <= y && y0 > y)) {
-          xs.push(x0 + ((y - y0) * (x1 - x0)) / (y1 - y0));
+        const [ax, ay] = pts[i];
+        const [bx, by] = pts[(i + 1) % pts.length];
+        const straddles = (ay <= y && by > y) || (by <= y && ay > y);
+        if (straddles) {
+          crossings.push(ax + ((y - ay) * (bx - ax)) / (by - ay));
         }
       }
-      xs.sort((a, b) => a - b);
-      for (let k = 0; k + 1 < xs.length; k += 2) {
-        this.fillRect(xs[k], y, xs[k + 1] - xs[k], 1, c);
+      crossings.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < crossings.length; k += 2) {
+        this.fillRect(crossings[k], y, crossings[k + 1] - crossings[k], 1, c);
       }
     }
   }
   // Filled ellipse, optionally rotated (radians), via polygon sampling.
   fillEllipse(cx: number, cy: number, rx: number, ry: number, rot: number, c: RGB): void {
+    const SEGMENTS = 28;
     const pts: Array<[number, number]> = [];
     const cos = Math.cos(rot);
     const sin = Math.sin(rot);
-    for (let i = 0; i < 28; i++) {
-      const a = (i / 28) * Math.PI * 2;
+    for (let seg = 0; seg < SEGMENTS; seg++) {
+      const a = (seg / SEGMENTS) * Math.PI * 2;
       const ex = Math.cos(a) * rx;
       const ey = Math.sin(a) * ry;
       pts.push([cx + ex * cos - ey * sin, cy + ex * sin + ey * cos]);
     }
     this.fillPolygon(pts, c);
+  }
+  // One quarter-circle arc of a rounded corner, drawn as stamps.
+  arcStroke(cx: number, cy: number, r: number, a0: number, a1: number, t: number, c: RGB): void {
+    for (let a = a0; a <= a1; a += 0.08) {
+      this.fillRect(
+        cx + Math.cos(a) * r - t / 2,
+        cy + Math.sin(a) * r - t / 2,
+        t,
+        t,
+        c,
+      );
+    }
   }
   // Rounded-rectangle outline: straight edges + quarter-circle corners.
   roundRectStroke(x: number, y: number, w: number, h: number, r: number, t: number, c: RGB): void {
@@ -432,23 +480,10 @@ class Canvas {
     this.fillRect(x + r, y + h - t, w - 2 * r, t, c);
     this.fillRect(x, y + r, t, h - 2 * r, c);
     this.fillRect(x + w - t, y + r, t, h - 2 * r, c);
-    const corners: Array<[number, number, number, number]> = [
-      [x + r, y + r, Math.PI, Math.PI * 1.5],
-      [x + w - r, y + r, Math.PI * 1.5, Math.PI * 2],
-      [x + w - r, y + h - r, 0, Math.PI * 0.5],
-      [x + r, y + h - r, Math.PI * 0.5, Math.PI],
-    ];
-    for (const [ccx, ccy, a0, a1] of corners) {
-      for (let a = a0; a <= a1; a += 0.08) {
-        this.fillRect(
-          ccx + Math.cos(a) * r - t / 2,
-          ccy + Math.sin(a) * r - t / 2,
-          t,
-          t,
-          c,
-        );
-      }
-    }
+    this.arcStroke(x + r, y + r, r, Math.PI, Math.PI * 1.5, t, c);
+    this.arcStroke(x + w - r, y + r, r, Math.PI * 1.5, Math.PI * 2, t, c);
+    this.arcStroke(x + w - r, y + h - r, r, 0, Math.PI * 0.5, t, c);
+    this.arcStroke(x + r, y + h - r, r, Math.PI * 0.5, Math.PI, t, c);
   }
 }
 
@@ -505,12 +540,33 @@ const FONT: Record<string, number[]> = {
 };
 
 function textWidth(text: string, scale: number): number {
-  if (text.length === 0) return 0;
-  return text.length * 6 * scale - scale;
+  let width = 0;
+  for (let i = 0; i < text.length; i++) width += 6 * scale;
+  return text.length === 0 ? 0 : width - scale;
+}
+
+// Draw one glyph of the bitmap font at (ox, y), scaled by `scale`.
+function drawGlyph(
+  canvas: Canvas,
+  ch: string,
+  ox: number,
+  y: number,
+  scale: number,
+  c: RGB,
+): void {
+  const glyph = FONT[ch] ?? FONT[" "];
+  for (let row = 0; row < 7; row++) {
+    const bits = glyph[row];
+    for (let col = 0; col < 5; col++) {
+      if (bits & (1 << (4 - col))) {
+        canvas.fillRect(ox + col * scale, y + row * scale, scale, scale, c);
+      }
+    }
+  }
 }
 
 function drawText(
-  cv: Canvas,
+  canvas: Canvas,
   text: string,
   x: number,
   y: number,
@@ -520,16 +576,8 @@ function drawText(
 ): void {
   const upper = text.toUpperCase();
   let ox = align === "center" ? x - textWidth(upper, scale) / 2 : x;
-  for (const ch of upper) {
-    const glyph = FONT[ch] ?? FONT[" "];
-    for (let row = 0; row < 7; row++) {
-      const bits = glyph[row];
-      for (let col = 0; col < 5; col++) {
-        if (bits & (1 << (4 - col))) {
-          cv.fillRect(ox + col * scale, y + row * scale, scale, scale, c);
-        }
-      }
-    }
+  for (let idx = 0; idx < upper.length; idx++) {
+    drawGlyph(canvas, upper[idx], ox, y, scale, c);
     ox += 6 * scale;
   }
 }
@@ -549,132 +597,152 @@ function noteStep(name: string): number {
   return DIATONIC[letter] - 2 + 7 * (octave - 4);
 }
 
-function render(notes: MelodyNote[]): Buffer {
-  const W = 1024;
-  const H = 1024;
-  const cv = new Canvas(W, H, IVORY);
+// Double frame: ink outer, gold inner.
+function drawCardFrame(canvas: Canvas, w: number, h: number): void {
+  canvas.strokeRect(18, 18, w - 36, h - 36, 4, INK);
+  canvas.strokeRect(30, 30, w - 60, h - 60, 2, GOLD);
+}
 
-  // Double frame: ink outer, gold inner.
-  cv.strokeRect(18, 18, W - 36, H - 36, 4, INK);
-  cv.strokeRect(30, 30, W - 60, H - 60, 2, GOLD);
+// Header: title, season line, divider, section label, Melody No. pill.
+function drawCardHeader(canvas: Canvas, w: number): void {
+  drawText(canvas, "SYMPHONY", w / 2, 62, 11, INK, "center");
+  drawText(canvas, "RHAPSODY NO. 1 - SEASON 1", w / 2, 158, 3, GOLD, "center");
+  canvas.fillRect(180, 196, w - 360, 3, GOLD);
+  drawText(canvas, "YOUR MELODY", w / 2, 222, 5, INK, "center");
+  drawText(canvas, "MELODY NO.", w / 2, 288, 3, GOLD, "center");
+  canvas.fillRect(322, 318, 380, 170, PANEL);
+  canvas.roundRectStroke(322, 318, 380, 170, 18, 3, GOLD);
+  drawText(canvas, MELODY_NO, w / 2, 330, 20, INK, "center");
+}
 
-  // Header.
-  drawText(cv, "SYMPHONY", W / 2, 62, 11, INK, "center");
-  drawText(cv, "RHAPSODY NO. 1 - SEASON 1", W / 2, 158, 3, GOLD, "center");
-  cv.fillRect(180, 196, W - 360, 3, GOLD);
-
-  // Section label + Melody No. in a gold pill.
-  drawText(cv, "YOUR MELODY", W / 2, 222, 5, INK, "center");
-  drawText(cv, "MELODY NO.", W / 2, 288, 3, GOLD, "center");
-  cv.fillRect(322, 318, 380, 170, PANEL);
-  cv.roundRectStroke(322, 318, 380, 170, 18, 3, GOLD);
-  drawText(cv, MELODY_NO, W / 2, 330, 20, INK, "center");
-
-  // Staff: 5 lines, 22 px apart; bottom line E4 at y = 648.
-  const staffTop = 560;
-  const staffBottom = 648;
-  const staffX0 = 120;
-  const staffX1 = 904;
+// Staff: 5 lines, 22 px apart; bottom line E4 at y = 648.
+// Returns the geometry the notes need: bottom line y and px per step.
+function drawStaff(canvas: Canvas): { bottom: number; stepPx: number } {
+  const top = 560;
+  const bottom = 648;
+  const x0 = 120;
+  const x1 = 904;
   const stepPx = 11;
   for (let i = 0; i < 5; i++) {
-    const y = staffTop + i * 22;
-    cv.fillRect(staffX0, y, staffX1 - staffX0, 2, INK);
+    const y = top + i * 22;
+    canvas.fillRect(x0, y, x1 - x0, 2, INK);
   }
   // Bar lines: single at the start, double bar at the end.
-  cv.fillRect(staffX0, staffTop, 3, staffBottom - staffTop, INK);
-  cv.fillRect(staffX1 - 8, staffTop, 3, staffBottom - staffTop, INK);
-  cv.fillRect(staffX1 - 2, staffTop, 2, staffBottom - staffTop, INK);
+  canvas.fillRect(x0, top, 3, bottom - top, INK);
+  canvas.fillRect(x1 - 8, top, 3, bottom - top, INK);
+  canvas.fillRect(x1 - 2, top, 2, bottom - top, INK);
+  return { bottom, stepPx };
+}
 
-  // The eight notes, evenly spaced across the staff: first note centre
-  // at x = 170, then one step of 97.5 px per note.
-  const STAFF_NOTE_X0 = 170;
-  const NOTE_SPACING = 97.5;
-  const noteX = (i: number): number => STAFF_NOTE_X0 + i * NOTE_SPACING;
-  notes.forEach((note, i) => {
-    const x = noteX(i);
-    const step = noteStep(note.name);
-    const y = staffBottom - stepPx * step;
-    // Ledger lines for line-positions outside the staff.
-    if (step > 8 && step % 2 === 0) {
-      for (let s = 10; s <= step; s += 2) {
-        cv.fillRect(x - 24, staffBottom - stepPx * s, 48, 3, INK);
-      }
+// One note on the staff: head, stem (+ flag for half beats), ledger
+// lines where needed, and its name + length labelled underneath.
+function drawNote(
+  canvas: Canvas,
+  note: MelodyNote,
+  x: number,
+  staffBottom: number,
+  stepPx: number,
+): void {
+  const step = noteStep(note.name);
+  const y = staffBottom - stepPx * step;
+  // Ledger lines for line-positions outside the staff.
+  if (step > 8 && step % 2 === 0) {
+    for (let s = 10; s <= step; s += 2) {
+      canvas.fillRect(x - 24, staffBottom - stepPx * s, 48, 3, INK);
     }
-    if (step < 0 && step % 2 === 0) {
-      for (let s = -2; s >= step; s -= 2) {
-        cv.fillRect(x - 24, staffBottom - stepPx * s, 48, 3, INK);
-      }
+  }
+  if (step < 0 && step % 2 === 0) {
+    for (let s = -2; s >= step; s -= 2) {
+      canvas.fillRect(x - 24, staffBottom - stepPx * s, 48, 3, INK);
     }
-    // Note head: filled ellipse, tilted like a written note.
-    cv.fillEllipse(x, y, 17, 11, -0.32, INK);
-    // Stem: up for notes below the middle line, down for notes above it.
-    const stemUp = step < 4;
-    if (stemUp) {
-      cv.fillRect(x + 13, y - 66, 3, 66, INK);
-      if (note.beats === 0.5) {
-        cv.fillPolygon(
-          [
-            [x + 13, y - 66],
-            [x + 37, y - 54],
-            [x + 31, y - 38],
-            [x + 13, y - 50],
-          ],
-          INK,
-        );
-      }
-    } else {
-      cv.fillRect(x - 16, y + 4, 3, 62, INK);
-      if (note.beats === 0.5) {
-        cv.fillPolygon(
-          [
-            [x - 16, y + 66],
-            [x + 8, y + 54],
-            [x + 2, y + 38],
-            [x - 16, y + 50],
-          ],
-          INK,
-        );
-      }
+  }
+  // Note head: filled ellipse, tilted like a written note.
+  canvas.fillEllipse(x, y, 17, 11, -0.32, INK);
+  // Stem: up for notes below the middle line, down for notes above it.
+  const stemUp = step < 4;
+  if (stemUp) {
+    canvas.fillRect(x + 13, y - 66, 3, 66, INK);
+    if (note.beats === 0.5) {
+      canvas.fillPolygon(
+        [
+          [x + 13, y - 66],
+          [x + 37, y - 54],
+          [x + 31, y - 38],
+          [x + 13, y - 50],
+        ],
+        INK,
+      );
     }
-    // Labels under the staff: note name, then its length in beats
-    // (short values only, so neighbouring labels never touch).
-    drawText(cv, note.name, x, 700, 3, INK, "center");
-    drawText(cv, note.beats === 0.5 ? "1/2" : "1", x, 732, 2, GOLD, "center");
-  });
+  } else {
+    canvas.fillRect(x - 16, y + 4, 3, 62, INK);
+    if (note.beats === 0.5) {
+      canvas.fillPolygon(
+        [
+          [x - 16, y + 66],
+          [x + 8, y + 54],
+          [x + 2, y + 38],
+          [x - 16, y + 50],
+        ],
+        INK,
+      );
+    }
+  }
+  // Labels under the staff: note name, then its length in beats
+  // (short values only, so neighbouring labels never touch).
+  drawText(canvas, note.name, x, 700, 3, INK, "center");
+  drawText(canvas, note.beats === 0.5 ? "1/2" : "1", x, 732, 2, GOLD, "center");
+}
 
-  // Footer: what the melody is, where it comes from, and the source.
-  cv.fillRect(180, 772, W - 360, 3, GOLD);
+// Footer: what the melody is, where it comes from, and the source.
+function drawCardFooter(canvas: Canvas, w: number): void {
+  canvas.fillRect(180, 772, w - 360, 3, GOLD);
   drawText(
-    cv,
+    canvas,
     "8 NOTES - C-MAJOR PENTATONIC - 1 BEAT = 0.45 S - 1/2 = HALF BEAT",
-    W / 2,
+    w / 2,
     796,
     2,
     INK,
     "center",
   );
-  drawText(cv, `SEED ${SEED_ADDRESS}`, W / 2, 826, 2, INK, "center");
+  drawText(canvas, `SEED ${SEED_ADDRESS}`, w / 2, 826, 2, INK, "center");
   drawText(
-    cv,
+    canvas,
     "KECCAK-256 OF THE ADDRESS - PUBLIC RECIPE",
-    W / 2,
+    w / 2,
     856,
     2,
     INK,
     "center",
   );
   drawText(
-    cv,
+    canvas,
     "SYMPHONY ($OPUS) - BNB CHAIN - SYMPHONY-OPUS.PAGES.DEV",
-    W / 2,
+    w / 2,
     892,
     2,
     GOLD,
     "center",
   );
-  drawText(cv, "NO ONE PLAYS A SYMPHONY ALONE", W / 2, 926, 2, INK, "center");
+  drawText(canvas, "NO ONE PLAYS A SYMPHONY ALONE", w / 2, 926, 2, INK, "center");
+}
 
-  return encodePNG(W, H, cv.buf);
+function render(notes: MelodyNote[]): Buffer {
+  const W = 1024;
+  const H = 1024;
+  const canvas = new Canvas(W, H, IVORY);
+  drawCardFrame(canvas, W, H);
+  drawCardHeader(canvas, W);
+  const staff = drawStaff(canvas);
+  // The eight notes, evenly spaced across the staff: first note centre
+  // at x = 170, then one step of 97.5 px per note.
+  const STAFF_NOTE_X0 = 170;
+  const NOTE_SPACING = 97.5;
+  notes.forEach((note, i) => {
+    drawNote(canvas, note, STAFF_NOTE_X0 + i * NOTE_SPACING, staff.bottom, staff.stepPx);
+  });
+  drawCardFooter(canvas, W);
+  return encodePNG(W, H, canvas.buf);
 }
 
 function main(): void {
